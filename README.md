@@ -1,35 +1,39 @@
 # kc110-mipi-shim
 
-Buildroot package that builds `libfixmipi.so` — an `LD_PRELOAD` shim for OpenIPC's `majestic` streaming daemon on HiSilicon Hi3518EV200 (cv200 family) cameras with an OV2735 MIPI sensor.
+> **2026-05-28 update — deprecated.** Root cause turned out to be four wrong fields in cv200's `ov2735_i2c_1080p.ini`, not a majestic code bug. Master majestic (`master+bcf6700` and later) constructs `combo_dev_attr_t` correctly from the `.ini` when those fields are right. This shim is kept here as a downstream workaround for users still on pre-master majestic builds. See "Deprecation path" below.
 
-## The bug
+Buildroot package that builds `libfixmipi.so` — an `LD_PRELOAD` shim for OpenIPC's `majestic` streaming daemon on HiSilicon Hi3518EV200 (cv200 family) cameras with an OV2735 MIPI sensor. Workaround for [OpenIPC/majestic#278](https://github.com/OpenIPC/majestic/issues/278) until the upstream fix lands.
 
-Upstream majestic builds two ioctl structs wrong for MIPI sensors on cv200:
+## The actual bug (now known)
 
-| ioctl | Wrong value | Correct value |
-|---|---|---|
-| `HI_MIPI_SET_DEV_ATTR` (`0x41306d01`, `_IOW('m', 1, combo_dev_attr_t)`) | `mipi_dev_attr.raw_data_type = 0` (uninitialized); `lane_id[]` = zeros | `raw_data_type = 2` (RAW10); `lane_id = [0, 1, -1, -1, -1, -1, -1, -1]` for OV2735 2-lane |
-| `VIU_DEV_ATTR_SET` (`0x40804900`) | `enIntfMode != VI_MODE_MIPI`; `au32CompMask[0]` wrong | `enIntfMode = 5` (`VI_MODE_MIPI`); `au32CompMask[0] = 0xfff00000` (RAW10 bits 12-21) |
+The shim was forcing two ioctls into a correct state at runtime. Both `HI_MIPI_SET_DEV_ATTR` and `VIU_DEV_ATTR_SET` were receiving garbled values *because the `.ini` was wrong*, not because majestic was constructing the struct wrong. Master majestic now has a `SET_DEV_ATTR: input_mode=N raw_data_type=N lanes=[…]` diagnostic log + a fail-fast that compares `[mode] input_mode` against `[vi_dev] Input_mod`, which made it possible to walk through the failure modes step-by-step.
 
-Kernel rejects `raw_data_type=0` with `invalid raw_data_type, must be in [2,5)` (valid: RAW10=2, RAW12=3, RAW14=4). The MIPI RX block never gets configured → no frames reach VI → majestic logs the familiar `Timeout from venc channel 0` / `ERR_ISP_?` cascade.
+The four wrong fields in cv200's `ov2735_i2c_1080p.ini` (all fixed in [OpenIPC/firmware#2155](https://github.com/OpenIPC/firmware/pull/2155)):
 
-Tracked upstream as **[OpenIPC/majestic#278](https://github.com/OpenIPC/majestic/issues/278)**. This shim exists as a workaround until that lands.
+| Field | Was | Now | Why |
+|---|---|---|---|
+| `[mode] input_mode` | `4` | `0` (`INPUT_MODE_MIPI`) | `4` is unused; MIPI is 0. |
+| `[mipi] data_type` | `3` (RAW12) | `2` (RAW10) | OV2735 outputs RAW10. |
+| `[mipi] lane_id` | `0\|1\|2\|3\|...` | `0\|1\|-1\|-1\|...` | OV2735 cv200 = 2 lanes. |
+| `[vi_dev] Input_mod` | `2` (DIGITAL_CAMERA) | `5` (MIPI) | Must agree with `[mode] input_mode` per master majestic's new check. |
 
-`combo_dev_attr_t` layout (32-bit ARM):
+Once those four fields are right, master majestic produces `LaneNum=2 RAW10 MIPI` in `/proc/driver/hi_mipi`, ISP/VENC IRQs climb, RTSP delivers clean H264 1080p — **no shim needed**. End-to-end verified on TP-Link Kasa KC110 (Hi3518EV200 + OV2735 2-lane RAW10).
 
-```
-offset 0..3   : u32 input_mode_t input_mode
-offset 4..7   : u32 mipi_dev_attr_t.raw_data_type    <-- patch this
-offset 8..23  : s16 mipi_dev_attr_t.lane_id[8]       <-- and these
-```
-
-## How the shim works
+## The shim itself
 
 `libfixmipi.so` intercepts `ioctl()` via `LD_PRELOAD` + `RTLD_NEXT`. When it sees `HI_MIPI_SET_DEV_ATTR` with `input_mode == 0` (MIPI), it overwrites `raw_data_type` and `lane_id[]` with the correct values, then calls the real `ioctl()`. Same for `VIU_DEV_ATTR_SET`. Logs a one-liner to stderr on first patch so you can see it firing in `dmesg` / `logread`.
 
 Source: [`src/libfixmipi.c`](src/libfixmipi.c) — ~70 lines.
 
-## Activation
+`combo_dev_attr_t` layout (32-bit ARM):
+
+```
+offset 0..3   : u32 input_mode_t input_mode
+offset 4..7   : u32 mipi_dev_attr_t.raw_data_type
+offset 8..23  : s16 mipi_dev_attr_t.lane_id[8]
+```
+
+## Activation (if you still need it)
 
 The shim must be wired in by exporting `LD_PRELOAD=/usr/lib/libfixmipi.so` from `/etc/init.d/S95majestic` before majestic starts:
 
@@ -48,27 +52,34 @@ This package ships only the `.so`. The activation lives in your firmware overlay
 
 Cross-compiled with the OpenIPC musl toolchain (`arm-openipc-linux-musleabi-gcc -O2 -fPIC -shared -ldl`). The resulting `libfixmipi.so` is ~5 KB stripped.
 
-## Hardware tested
+## Who still needs this
 
-- **TP-Link Kasa KC110** — Hi3518EV200 + OV2735 (MIPI 2-lane, RAW10) + RTL8188FU. Builder device entry at [OpenIPC/builder#99](https://github.com/OpenIPC/builder/pull/99).
+You need the shim if **any** of the below applies:
+- Your `majestic` binary is older than `master+bcf6700` (2026-05-28) — master with the diagnostic log + fail-fast.
+- Your `ov2735_i2c_1080p.ini` doesn't have the four fields above set correctly.
+- You're using an OV2735 on cv200 hardware (Hi3518EV200, Hi3516CV200, etc.) AND not yet on a build that includes [OpenIPC/firmware#2155](https://github.com/OpenIPC/firmware/pull/2155).
 
-Probably also affects any other cv200 board using a MIPI sensor with majestic, but only KC110 verified.
+If none of those apply, the shim does nothing useful — drop it.
 
-## Dependencies (other related work)
+## Deprecation path
 
-- **[OpenIPC/firmware#2154](https://github.com/OpenIPC/firmware/pull/2154)** — cv200 `load_hisilicon` OV2735 case. Without this, vendor modules don't load on `sensor=ov2735`.
-- **[OpenIPC/firmware#2155](https://github.com/OpenIPC/firmware/pull/2155)** — cv200 `ov2735_i2c_1080p.ini` (`input_mode=4`→`0` MIPI, `lane_id` 4-lane→2-lane). Without this, ISP driver can't even attempt MIPI config.
+Once both of these land:
+1. [OpenIPC/firmware#2155](https://github.com/OpenIPC/firmware/pull/2155) merges (4-field cv200 `.ini` fix).
+2. `BR2_PACKAGE_MAJESTIC` fetches a build at or past `master+bcf6700`.
 
-If both #2154 and #2155 land but #278 doesn't, you still need this shim. If #278 lands, you can drop the shim entirely (provided your .ini values are correct, i.e. #2155 landed too).
-
-## Long-term plan
-
-Once [OpenIPC/majestic#278](https://github.com/OpenIPC/majestic/issues/278) is fixed:
+Then:
 
 1. Drop `BR2_PACKAGE_KC110_MIPI_SHIM=y` from your defconfig.
 2. Remove the `LD_PRELOAD` export from `S95majestic`.
 3. Verify majestic starts without the shim.
 4. Delete this package.
+5. This repo can be archived.
+
+## Hardware tested
+
+- **TP-Link Kasa KC110** — Hi3518EV200 + OV2735 (MIPI 2-lane, RAW10) + RTL8188FU. Builder device entry at [OpenIPC/builder#99](https://github.com/OpenIPC/builder/pull/99).
+
+Probably also affects any other cv200 board using an OV2735 sensor with a pre-fixed `.ini`, but only KC110 verified.
 
 ## License
 
